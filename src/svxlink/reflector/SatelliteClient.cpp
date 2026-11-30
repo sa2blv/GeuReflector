@@ -343,6 +343,17 @@ void SatelliteClient::sendTgInterest(const std::set<uint32_t>& tgs)
 } /* SatelliteClient::sendTgInterest */
 
 
+void SatelliteClient::sendQsy(uint32_t from_tg, uint32_t to_tg)
+{
+  if (!m_con.isConnected() || !m_hello_received) return;
+  // The parent does not carry TGs outside our filter
+  if (!m_filter.empty() && !m_filter.matches(from_tg)) return;
+  geulog::info("satellite", "Asking parent to QSY TG #", from_tg,
+               " -> TG #", to_tg);
+  sendMsg(MsgPeerQsy(from_tg, to_tg));
+} /* SatelliteClient::sendQsy */
+
+
 void SatelliteClient::handleMsgPeerQsy(std::istream& is)
 {
   MsgPeerQsy msg;

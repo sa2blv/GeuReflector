@@ -2157,6 +2157,10 @@ whose TG filter passes from_tg. A receiving reflector asks its own clients on
 from_tg to QSY and passes the message on to its satellites; any other
 satellite (e.g. a PBX) moves its own users of from_tg to to_tg. Satellites
 that do not know the message ignore it.
+
+Also sent satellite -> parent when a client on the satellite requests a QSY
+(or the QSY PTY command is used there). The parent QSYs its own clients and
+its other satellites, and announces it on its UDP trunks.
 */
 class MsgPeerQsy : public ReflectorMsgBase<130>
 {

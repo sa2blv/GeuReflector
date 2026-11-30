@@ -131,6 +131,7 @@ class SatelliteLink : public sigc::trackable
     void handleMsgPeerClientDisconnected(std::istream& is);
     void handleMsgPeerClientRx(std::istream& is);
     void handleMsgPeerClientStatus(std::istream& is);
+    void handleMsgPeerQsy(std::istream& is);
     void sendMsg(const ReflectorMsg& msg);
     void heartbeatTick(Async::Timer* t);
     void sendDuplexInfo(void);

@@ -269,6 +269,9 @@ void SatelliteLink::onFrameReceived(FramedTcpConnection* con,
     case MsgPeerClientStatus::TYPE:
       handleMsgPeerClientStatus(ss);
       break;
+    case MsgPeerQsy::TYPE:
+      handleMsgPeerQsy(ss);
+      break;
     default:
       geulog::warn("satellite", "Unknown message type=", header.type());
       break;
@@ -643,6 +646,27 @@ void SatelliteLink::sendQsy(uint32_t from_tg, uint32_t to_tg)
                from_tg, " -> TG #", to_tg);
   sendMsg(MsgPeerQsy(from_tg, to_tg));
 } /* SatelliteLink::sendQsy */
+
+
+void SatelliteLink::handleMsgPeerQsy(std::istream& is)
+{
+  MsgPeerQsy msg;
+  if (!msg.unpack(is))
+  {
+    geulog::error("satellite", "Satellite '", m_satellite_id,
+                  "': failed to unpack MsgPeerQsy");
+    return;
+  }
+  // Only TGs this satellite is allowed to carry
+  if (!filterPassesTg(msg.fromTg()))
+  {
+    geulog::info("satellite", "Satellite '", m_satellite_id,
+                 "': ignoring QSY for TG #", msg.fromTg(),
+                 " (outside its TG filter)");
+    return;
+  }
+  m_reflector->qsyFromSatellite(this, msg.fromTg(), msg.toTg());
+} /* SatelliteLink::handleMsgPeerQsy */
 
 
 void SatelliteLink::handleMsgPeerNodeList(std::istream& is)

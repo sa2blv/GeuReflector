@@ -914,6 +914,12 @@ void Reflector::requestQsy(ReflectorClient *client, uint32_t tg)
     return;
   }
 
+  // On a satellite: ask the parent to QSY the rest of the network too.
+  if (m_is_satellite && (m_satellite_client != nullptr))
+  {
+    m_satellite_client->sendQsy(current_tg, tg);
+  }
+
     // Peter's UDP-trunk QSY announce (unchanged).
     MSG_Trunk_Change msg_trunk;
     msg_trunk.talker_status = 4;
@@ -928,7 +934,8 @@ void Reflector::requestQsy(ReflectorClient *client, uint32_t tg)
 } /* Reflector::requestQsy */
 
 
-bool Reflector::qsyTg(uint32_t from_tg, uint32_t to_tg)
+bool Reflector::qsyTg(uint32_t from_tg, uint32_t to_tg,
+                      SatelliteLink* sat_except)
 {
   if ((from_tg == 0) || (to_tg == 0) || (from_tg == to_tg))
   {
@@ -949,10 +956,49 @@ bool Reflector::qsyTg(uint32_t from_tg, uint32_t to_tg)
   // Clients on satellites never see MsgRequestQsy: tell the satellites
   for (const auto& kv : m_satellite_con_map)
   {
+    if (kv.second == sat_except) continue;
     kv.second->sendQsy(from_tg, to_tg);
   }
   return true;
 } /* Reflector::qsyTg */
+
+
+void Reflector::qsyFromSatellite(SatelliteLink* sat, uint32_t from_tg,
+                                 uint32_t to_tg)
+{
+  const std::string& sat_id = sat->satelliteId();
+  if ((from_tg == 0) || (to_tg == 0) || (from_tg == to_tg))
+  {
+    geulog::info("satellite", "Satellite '", sat_id,
+                 "': ignoring invalid QSY TG #", from_tg, " -> TG #", to_tg);
+    return;
+  }
+  if (!TGHandler::instance()->qsyEnableForTG(from_tg))
+  {
+    geulog::info("satellite", "Satellite '", sat_id, "': QSY disabled for TG #",
+                 from_tg, " (QSY_ENABLE=0)");
+    return;
+  }
+
+  geulog::info("satellite", "Satellite '", sat_id, "': requests QSY TG #",
+               from_tg, " -> TG #", to_tg);
+
+  // Our own clients on from_tg + the other satellites carrying it. The
+  // requesting satellite has already moved its own clients.
+  if (!qsyTg(from_tg, to_tg, sat))
+  {
+    return;
+  }
+
+  // Peter's UDP-trunk QSY announce, as for a local client's request.
+  MSG_Trunk_Change msg_trunk;
+  msg_trunk.talker_status = 4;
+  msg_trunk.tg = from_tg;
+  msg_trunk.new_tg = to_tg;
+  msg_trunk.talker = sat_id;
+  ReflectorTrunkManager::instance()->handleOutgoingMessage_width_remap(
+      from_tg, msg_trunk);
+} /* Reflector::qsyFromSatellite */
 
 
 Async::SslCertSigningReq
@@ -3586,6 +3632,10 @@ void Reflector::ctrlPtyDataReceived(const void *buf, size_t count)
       errss << "QSY TG #" << from_tg << " -> TG #" << to_tg
             << " is blocked (QSY_BLOCK_TGS/QSY_BLOCK_TO_TGS)";
       goto write_status;
+    }
+    if (m_is_satellite && (m_satellite_client != nullptr))
+    {
+      m_satellite_client->sendQsy(from_tg, to_tg);
     }
     m_cmd_pty->write("QSY: TG #" + std::to_string(from_tg) + " -> TG #" +
                      std::to_string(to_tg) + "\n");

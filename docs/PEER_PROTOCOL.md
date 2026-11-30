@@ -605,7 +605,7 @@ receiving these types ignores them and falls back to the existing
 | Type | Name | Fields |
 |------|------|--------|
 | 129  | `MsgPeerTgInterest` | `string peer_id`, `uint32[] tgs` (satellite → parent: the TGs the satellite monitors) |
-| 130  | `MsgPeerQsy`        | `uint32 from_tg`, `uint32 to_tg` (parent → satellite: QSY from_tg → to_tg) |
+| 130  | `MsgPeerQsy`        | `uint32 from_tg`, `uint32 to_tg` (both directions: QSY from_tg → to_tg) |
 
 **`MsgPeerTgInterest` (129):** a satellite advertises the TGs its own clients
 (and its own satellites) monitor, so the parent routes that traffic to it
@@ -625,6 +625,18 @@ own satellites (tree, so no loop). Directly-connected clients still get
 unchanged and runs in parallel. QSY config (`AUTO_QSY`, `AUTO_QSY_AFTER`,
 `QSY_ENABLE`, `QSY_FOLLOW`, `QSY_TGS`) is per-TG then GLOBAL — see
 `svxreflector.conf.in`.
+
+**Satellite → parent.** When a client on a satellite requests a QSY (or the
+satellite's `QSY` PTY command is used) the satellite QSYs its own clients and
+also sends `MsgPeerQsy(from_tg, to_tg)` up to its parent, if its own
+`SATELLITE_FILTER` passes `from_tg`. The parent ignores it unless the
+satellite's filter passes `from_tg` and `QSY_ENABLE` is set for that TG on
+the parent; `QSY_BLOCK_TGS`/`QSY_BLOCK_TO_TGS` apply as for a local request.
+The parent then QSYs its own clients, sends `MsgPeerQsy` to every *other*
+satellite (not back to the sender) and sends Peter's UDP-trunk QSY announce
+with the satellite id as talker. A `MsgPeerQsy` a satellite receives from its
+parent is never sent back up, so there is no loop. Auto-QSY on a satellite
+stays local. An old parent logs the message as unknown and ignores it.
 
 `MsgPeerNodeList` is emitted by the reflector on local client login, logout,
 or TG change, debounced to 500 ms, and broadcast to every trunk peer. Peers

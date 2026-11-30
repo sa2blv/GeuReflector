@@ -55,6 +55,9 @@ class SatelliteClient : public sigc::trackable
     // TGs this reflector's clients (and satellites) monitor, sent up to the
     // parent as MsgPeerTgInterest so it can advertise them to its trunks.
     void sendTgInterest(const std::set<uint32_t>& tgs);
+    // A local QSY (client request or QSY PTY command): ask the parent to
+    // QSY the rest of the network as well (MsgPeerQsy, satellite -> parent).
+    void sendQsy(uint32_t from_tg, uint32_t to_tg);
     void sendClientRx(const std::string& callsign,
                       const std::string& rx_json);
     void sendClientStatus(const std::string& callsign,

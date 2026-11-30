@@ -238,8 +238,24 @@ class Reflector : public sigc::trackable
      * Directly connected clients on from_tg get MsgRequestQsy, satellites
      * whose filter passes from_tg get MsgPeerQsy. Peter's UDP-trunk QSY
      * announce (talker_status=4) is kept separately in the callers.
+     * sat_except, if set, is a satellite that is not told (the satellite
+     * the QSY came from).
      */
-    bool qsyTg(uint32_t from_tg, uint32_t to_tg);
+    bool qsyTg(uint32_t from_tg, uint32_t to_tg,
+               SatelliteLink* sat_except = nullptr);
+
+    /**
+     * @brief   A satellite asks us (its parent) to QSY a talk group
+     * @param   sat     The satellite the request came from
+     * @param   from_tg The talk group to leave
+     * @param   to_tg   The talk group to go to
+     *
+     * Handled like a QSY request from a local client: QSY_ENABLE and
+     * QSY_BLOCK_* are checked, local clients and the other satellites are
+     * told and the QSY is announced on Peter's UDP trunks.
+     */
+    void qsyFromSatellite(SatelliteLink* sat, uint32_t from_tg,
+                          uint32_t to_tg);
 
     Async::EncryptedUdpSocket* udpSocket(void) const { return m_udp_sock; }
 
