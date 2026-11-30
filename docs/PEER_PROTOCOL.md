@@ -949,3 +949,42 @@ local-delivery) the alias deliberately keeps separate.
 | `src/svxlink/reflector/svxreflector.conf.in` | Added prefix-based trunk example config |
 | `src/versions` | Version bumped to `1.3.99.12+trunk1` |
 | `src/svxlink/reflector/svxreflector.cpp` | Updated startup banner |
+
+
+## BLV (UDP) trunk audio ordering
+
+BLV trunk audio (`MsgUdpAudio_trunk`, type 101) used to be sent with sequence
+number 0 and relayed the moment it arrived. Since every client gets its own
+gap-free sequence numbers from the reflector, a frame that overtook another
+on the trunk was played out of order by the nodes and a lost frame was not
+noticed.
+
+Senders now put a running sequence number (1..65535, wrapping to 1; 0 is
+never used) per peer and wire TG in the `ReflectorUdpMsgV2` header. Relayed
+audio gets the outgoing peer's own numbers. The receiver
+(`BlvTrunkReorder`) keeps one stream per (source host, local TG):
+
+- in-order frames go out at once (no added delay);
+- a frame ahead of a gap waits for the missing one at most
+  `[ReflectorTrunk] ReorderMs` (default 60 ms, 0 = off); then the gap is
+  skipped and counted as lost;
+- frames older than the last delivered one, and duplicates, are dropped;
+- the sender's numbers run on across transmissions, so after a pause the
+  stream just continues; a jump of more than 200 frames, or a step
+  backwards after more than 3 s of silence, resynchronises it (sender
+  restart);
+- a new or resynchronised stream waits up to `ReorderMs` for the frame
+  before its first one, so a swap of the very first two frames is also put
+  right (this costs at most `ReorderMs` once, at the start of the stream);
+- a talker stop (status 1) or flush (status 5) from the source first hands
+  on everything held for that TG.
+
+Sequence number 0 means an older sender: its frames are passed on directly
+as before, so mixed old/new trunks keep working. Old receivers ignore the
+field. Tested old->new, new->old, old->old and new->new: no frames lost, no
+errors; frames are put back in order only on legs where both ends are new. Counters per peer are in the trunk status JSON under `rxReorder`
+(`delivered`, `reordered`, `lost`, `late`, `duplicate`, `resync`).
+
+Timing jitter itself (frames arriving in bursts) is not smoothed here; it
+is left to the receiving side (the nodes' own audio buffering and, on
+full-duplex TGs, the `TGMixer` jitter buffer, `MIX_JITTER_MS`).

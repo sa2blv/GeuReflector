@@ -63,7 +63,7 @@ set(REFLECTOR_SOURCES
   AnnouncePlayer.cpp AnnounceManager.cpp
   TwinLink.cpp
   SatelliteLink.cpp SatelliteClient.cpp
-  ReflectorTrunkManager.cpp ReflectorClientUdp.cpp ExternaConfigFetcher.cpp 
+  ReflectorTrunkManager.cpp BlvTrunkReorder.cpp ReflectorClientUdp.cpp ExternaConfigFetcher.cpp 
 )
 if(WITH_MQTT)
   list(APPEND REFLECTOR_SOURCES MqttPublisher.cpp)

@@ -139,9 +139,14 @@ struct TrunkPeer {
     std::string Trunk_type;
     std::string Trunk_type_send;
     std::string Crypt_key;
+    // Next BLV audio sequence number per TG as sent on the wire (1..65535,
+    // 0 is never sent). The receiver uses it to put frames back in order.
+    std::map<int, uint16_t> tx_seq;
 
     //    std::shared_ptr Async::TcpClient<> con;
 };
+
+class BlvTrunkReorder;
 
 
 using namespace std;
@@ -260,12 +265,22 @@ public:
 
     void sendNodeList_geu(const std::vector<MsgPeerNodeList::NodeEntry>& nodes);
 
+    // Receive-side reorder buffer (owned by Reflector), for the status JSON.
+    void setReorder(const BlvTrunkReorder* r) { m_reorder = r; }
+
 
 
 
 private:
 
     std::map<int, std::string> last_talker;  // tg -> callsign
+    const BlvTrunkReorder* m_reorder = nullptr;
+
+    // Take the next audio sequence number for this peer and wire TG.
+    static uint16_t takeTxSeq(TrunkPeer& peer, int wire_tg);
+    // Pack header (with sequence number) + audio for one peer.
+    static bool packAudio(TrunkPeer& peer, int wire_tg,
+                          const ReflectorUdpMsg& msg, std::ostringstream& ss);
 
     const Async::Config* m_cfg = nullptr;
     int m_localAudioPort = 5401;

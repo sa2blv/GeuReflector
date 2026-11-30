@@ -37,6 +37,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 #include "ReflectorClientUdp.h"
 
 #include "ReflectorMsg.h"
+#include "BlvTrunkReorder.h"
 
 
 #include <iostream>
@@ -528,6 +529,28 @@ void ReflectorTrunkManager::incomming_filter(std::vector<int>& tgs, std::string 
 }
 
 // --- send incomming audio to all trunk peers ---
+uint16_t ReflectorTrunkManager::takeTxSeq(TrunkPeer& peer, int wire_tg)
+{
+    auto it = peer.tx_seq.find(wire_tg);
+    if (it == peer.tx_seq.end())
+    {
+        it = peer.tx_seq.emplace(wire_tg, 1).first;
+    }
+    const uint16_t seq = it->second;
+    it->second = BlvTrunkReorder::nextSeq(seq);
+    return seq;
+}
+
+
+bool ReflectorTrunkManager::packAudio(TrunkPeer& peer, int wire_tg,
+    const ReflectorUdpMsg& msg, std::ostringstream& ss)
+{
+    ReflectorUdpMsgV2 header(msg.type(), 0, takeTxSeq(peer, wire_tg));
+    // Not inside assert(): with NDEBUG the packing would be compiled out.
+    return header.pack(ss) && msg.pack(ss);
+}
+
+
 void ReflectorTrunkManager::handleOutgoingAudio(int tg, std::ostringstream& msg)
 {
 
@@ -617,16 +640,13 @@ void ReflectorTrunkManager::handleOutgoingAudio_width_remap(int tg, MsgUdpAudio_
             msg_trunk.tg = find_remap_dest_from_tg(peer.Translation, tg);
         }
 
-        ReflectorUdpMsgV2 header(msg_trunk.type(), 0,
-            0 & 0xffff);
-
-
-        ostringstream ss;
-        assert(header.pack(ss) && msg_trunk.pack(ss));
-
-
         if (isTalkgroupAllowed(peer, tg))
         {
+            ostringstream ss;
+            if (!packAudio(peer, msg_trunk.tg, msg_trunk, ss))
+            {
+                continue;
+            }
             if (peer.Crypt_key != "")
             {
                 peer.client->sendUdp_crypt(ss.str().data(), ss.str().size(), peer.Crypt_key);
@@ -655,20 +675,17 @@ void ReflectorTrunkManager::handleOutgoingAudio_width_remap_tg_send(int tg, MsgU
             msg_trunk.tg = find_remap_dest_from_tg(peer.Translation, tg);
         }
 
-        ReflectorUdpMsgV2 header(msg_trunk.type(), 0,
-            0 & 0xffff);
-
-
-        ostringstream ss;
-        assert(header.pack(ss) && msg_trunk.pack(ss));
-
-
         if (Trunk_type_send == "" || Trunk_type_send == peer.Trunk_type
             || (peer.Trunk_type.find(',') != std::string::npos && peer.Trunk_type.find(Trunk_type_send) != std::string::npos))
         {
 
             if (isTalkgroupAllowed(peer, tg))
             {
+                ostringstream ss;
+                if (!packAudio(peer, msg_trunk.tg, msg_trunk, ss))
+                {
+                    continue;
+                }
                 if (peer.Crypt_key != "")
                 {
                     peer.client->sendUdp_crypt(ss.str().data(), ss.str().size(), peer.Crypt_key);
@@ -725,10 +742,12 @@ void ReflectorTrunkManager::handleOutgoingMix(int tg,
         msg_trunk.tg = (peer.Use_tg_translation == true)
             ? find_remap_dest_from_tg(peer.Translation, tg) : tg;
 
-        ReflectorUdpMsgV2 header(msg_trunk.type(), 0, 0 & 0xffff);
+        if (!peer.client)
+        {
+            continue;
+        }
         ostringstream ss;
-        // Not inside assert(): with NDEBUG the packing would be compiled out.
-        if (!header.pack(ss) || !msg_trunk.pack(ss) || !peer.client)
+        if (!packAudio(peer, msg_trunk.tg, msg_trunk, ss))
         {
             continue;
         }
@@ -899,13 +918,6 @@ void ReflectorTrunkManager::handleOutgoingAudio_resend(int tg, std::stringstream
 void ReflectorTrunkManager::handleOutgoingAudio_resend_newmsg(int tg, ReflectorUdpMsg& msg_new, std::string host)
 {
 
-    ReflectorUdpMsgV2 header(msg_new.type(), 0,
-        0 & 0xffff);
-
-
-    ostringstream ss;
-    assert(header.pack(ss) && msg_new.pack(ss));
-
 
 
     std::string Trunk_type_send;
@@ -936,7 +948,13 @@ void ReflectorTrunkManager::handleOutgoingAudio_resend_newmsg(int tg, ReflectorU
             //  if (Trunk_type_send == "" || Trunk_type_send == peer.Trunk_type)
             if (Trunk_type_send.empty() || Trunk_type_send.find(peer.Trunk_type) != std::string::npos)
             {
-                //                std::cout << "Sending\r\n  ";
+                // Relayed audio: the frames were put back in order on
+                // receive and get this peer's own sequence numbers.
+                ostringstream ss;
+                if (!packAudio(peer, tg, msg_new, ss))
+                {
+                    continue;
+                }
                 if (peer.Crypt_key != "")
                 {
                     peer.client->sendUdp_crypt(ss.str().data(), ss.str().size(), peer.Crypt_key);
@@ -1247,6 +1265,10 @@ Json::Value ReflectorTrunkManager::JSON_array_staus()
             translationDestArray.append(entry);
         }
         p["translationDest"] = translationDestArray;
+        if (m_reorder != nullptr)
+        {
+            p["rxReorder"] = m_reorder->statsJson(peer.host);
+        }
 
         root.append(p);
     }

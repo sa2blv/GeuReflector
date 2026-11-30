@@ -437,6 +437,9 @@ Reflector::~Reflector(void)
   m_sat_srv = nullptr;
   delete m_satellite_client;
   m_satellite_client = nullptr;
+  ReflectorTrunkManager::instance()->setReorder(nullptr);
+  delete m_blv_reorder;
+  m_blv_reorder = nullptr;
   delete m_twin_link;
   m_twin_link = nullptr;
   for (auto& kv : m_twin_pending_cons)
@@ -470,6 +473,25 @@ bool Reflector::initialize(Async::Config &cfg)
   TGHandler::instance()->setConfig(m_cfg);
   ReflectorTrunkManager::instance()->setConfig(m_cfg);
   ReflectorTrunkManager::instance()->init();
+
+  // Put BLV trunk audio back in order before it is relayed. ReorderMs is the
+  // longest a frame waits for a missing one (default 60 ms, 0 = off).
+  unsigned blv_reorder_ms = 60;
+  cfg.getValue("ReflectorTrunk", "ReorderMs", blv_reorder_ms);
+  if (blv_reorder_ms > 500) { blv_reorder_ms = 500; }
+  if (blv_reorder_ms > 0)
+  {
+    m_blv_reorder = new BlvTrunkReorder(
+        [this](const std::string& src, MsgUdpAudio_trunk& msg)
+        {
+          processBlvTrunkAudio(src, msg);
+        });
+    m_blv_reorder->setMaxWaitMs(blv_reorder_ms);
+    ReflectorTrunkManager::instance()->setReorder(m_blv_reorder);
+  }
+  geulog::info("trunk", "BLV trunk reorder buffer: ",
+               (blv_reorder_ms > 0) ? std::to_string(blv_reorder_ms) + " ms"
+                                    : std::string("off"));
 
   std::string listen_port("5300");
   cfg.getValue("GLOBAL", "LISTEN_PORT", listen_port);
@@ -6685,6 +6707,152 @@ void Reflector::send_heartbeat_trunk(Timer* t)
     ReflectorTrunkManager::instance()->Heartbeat_send();
 }
 
+void Reflector::processBlvTrunkAudio(const std::string& src,
+                                     MsgUdpAudio_trunk& msg)
+{
+    // add time to live
+    if (msg.ttl == 0)
+    {
+        return;
+    }
+    else
+    {
+        msg.ttl--;
+    }
+
+    // Attribute this trunk audio to a talker callsign: prefer the
+    // per-frame Talker field, else the callsign learned from this
+    // source's TalkerStart (many bridges tag only the TalkerStart).
+    std::string trunk_cs = msg.Talker;
+    if (trunk_cs.empty())
+    {
+        auto tcit = m_trunk_talker.find(std::make_pair(msg.tg, src));
+        if (tcit != m_trunk_talker.end()) { trunk_cs = tcit->second; }
+    }
+
+    // Half-duplex arbitration: only ONE source (a local client or a
+    // single trunk) may own the TG. Audio from any other trunk is
+    // dropped here -- not broadcast and not relayed onward -- so a
+    // client never gets two interleaved Opus streams. Full-duplex TGs
+    // skip this: the mixer blends all sources.
+    if (!TGHandler::instance()->fullDuplexForTG(msg.tg))
+    {
+        if (!blvTrunkClaimTG(msg.tg, src, trunk_cs))
+        {
+            return;
+        }
+    }
+
+    // Trunk self-echo guard: if this trunk talker is one of OUR OWN
+    // local clients on this TG, the audio has looped back over the
+    // bridge/trunk. Drop it entirely so it never reaches ANY local
+    // client -- the originator included, which is crucial for simplex
+    // nodes that would otherwise hear the delayed echo after releasing
+    // PTT. The client's own direct audio is already in the mix. Chain-
+    // safe: at a transit reflector the callsign is not local, so the
+    // audio is relayed on as normal.
+    if (!trunk_cs.empty())
+    {
+        for (ReflectorClient* lc :
+                 TGHandler::instance()->clientsForTG(msg.tg))
+        {
+            if (lc->callsign() == trunk_cs)
+            {
+                return;
+            }
+        }
+        // ... or one of our satellites talking on a full-duplex TG
+        // (e.g. a PBX caller): its own audio is already in the mix.
+        for (auto& kv : m_satellite_con_map)
+        {
+            if ((kv.second != nullptr) &&
+                (kv.second->fdxTalker(msg.tg) == trunk_cs))
+            {
+                return;
+            }
+        }
+    }
+
+    if (TGHandler::instance()->fullDuplexForTG(msg.tg))
+    {
+      // Full-duplex: blend the remote stream into the mixer instead
+      // of the raw single-talker relay, so it mixes with local
+      // talkers and no client ever gets two overlapping Opus streams.
+      feedMeshAudioToMixer(msg.tg, "u:" + src,
+                           msg.audioData(), trunk_cs);
+    }
+    else
+    {
+
+   broadcastUdpMsg(msg,
+   			 ReflectorClient::mkOrFilter(
+  		 ReflectorClient::TgFilter(msg.tg),
+  		 ReflectorClient::mkAndFilter(
+	 ReflectorClient::TgMonitorFilter(msg.tg),
+	 ReflectorClient::mkAndFilter(
+  	 ReflectorClient::PassiveObserverFilter(),
+  	 ReflectorClient::EarliestMonitorTalkerFilter(msg.tg)))));
+      
+    }
+    // Send to other BLV trunks. On a full-duplex TG the mixer does it
+    // (onMixReady -> handleOutgoingMix: mix-minus per peer), so the
+    // raw relay would give the next hop a second, interleaved stream.
+    if (!TGHandler::instance()->fullDuplexForTG(msg.tg))
+    {
+      ReflectorTrunkManager::instance()->handleOutgoingAudio_resend_newmsg(msg.tg, msg, src);
+    }
+
+    std::string trunk_type = ReflectorTrunkManager::instance()->get_trunk_type(src);
+
+    // GEU Refletor send_to trunks;
+    for (auto* link : m_trunk_links)
+    {
+        std::string trunk_type_link = link->get_trunk_type();
+      //  std::cout << "Packet in " << trunk_type_link << " send " << trunk_type << "\r\n";
+
+        bool should_send = false;
+
+        if (trunk_type.empty() || trunk_type == trunk_type_link)
+        {
+            should_send = true;
+        }
+        else
+        {
+            // Parse trunk_type (the CSV one) looking for trunk_type_link
+            std::string csv = trunk_type + ",";
+            std::string token;
+            for (char c : csv)
+            {
+                if (c == ',')
+                {
+                    if (token == trunk_type_link) { should_send = true; break; }
+                    token.clear();
+                }
+                else
+                {
+                    token += c;
+                }
+            }
+        }
+
+        if (should_send)
+        {
+            link->onLocalAudio(msg.tg, msg.audioData());
+        }
+    }
+
+    // Full-duplex TGs reach satellites through the mixer (onMixReady),
+    // so the raw relay would give them a second, overlapping stream.
+    if (!TGHandler::instance()->fullDuplexForTG(msg.tg))
+    {
+      for (auto& kv : m_satellite_con_map)
+      {
+          kv.second->onParentAudio(msg.tg, msg.audioData());
+      }
+    }
+} /* Reflector::processBlvTrunkAudio */
+
+
 void Reflector::on_trunk_udp_data_recived(const IpAddress& addr, uint16_t port, void* buf, int count)
 {
 
@@ -6811,178 +6979,31 @@ void Reflector::on_trunk_udp_data_recived(const IpAddress& addr, uint16_t port, 
     }
     if (header_v2a.type() == 101)
     {
-
-
         MsgUdpAudio_trunk msg;
-        if (!msg.unpack(ss))
+        if (!msg.unpack(ss) || msg.audioData().empty())
         {
-            //  cerr << "*** WARNING["
-            //       << "]: Could not unpack incoming MsgUdpAudioV1 message" << endl;
             return;
         }
 
+        const std::string src = addr.toString();
 
+        // Map to the LOCAL TG first: every check (talker lock, duplex mode,
+        // callsign table, reorder stream) is about the local TG.
+        msg.tg = ReflectorTrunkManager::instance()->get_tg_from_dest_table(msg.tg, src);
 
-        if (!msg.audioData().empty())
+        // Senders with sequence numbers go through the reorder buffer, which
+        // hands the frames to processBlvTrunkAudio() in order. Sequence 0 is
+        // an older sender: pass it straight on as before.
+        const uint16_t seq = header_v2a.sequenceNum();
+        if ((m_blv_reorder != nullptr) && (seq != 0))
         {
-            // Send message to local nodes	
-
-
-            // add time to live
-            if (msg.ttl == 0)
-            {
-                return;
-            }
-            else
-            {
-                msg.ttl--;
-            }
-
-
-            const std::string src = addr.toString();
-
-            // Map to the LOCAL TG first: every check below (talker lock,
-            // duplex mode, callsign table) is about the local TG.
-            msg.tg = ReflectorTrunkManager::instance()->get_tg_from_dest_table(msg.tg, src);
-
-            // Attribute this trunk audio to a talker callsign: prefer the
-            // per-frame Talker field, else the callsign learned from this
-            // source's TalkerStart (many bridges tag only the TalkerStart).
-            std::string trunk_cs = msg.Talker;
-            if (trunk_cs.empty())
-            {
-                auto tcit = m_trunk_talker.find(std::make_pair(msg.tg, src));
-                if (tcit != m_trunk_talker.end()) { trunk_cs = tcit->second; }
-            }
-
-            // Half-duplex arbitration: only ONE source (a local client or a
-            // single trunk) may own the TG. Audio from any other trunk is
-            // dropped here -- not broadcast and not relayed onward -- so a
-            // client never gets two interleaved Opus streams. Full-duplex TGs
-            // skip this: the mixer blends all sources.
-            if (!TGHandler::instance()->fullDuplexForTG(msg.tg))
-            {
-                if (!blvTrunkClaimTG(msg.tg, src, trunk_cs))
-                {
-                    return;
-                }
-            }
-
-            // Trunk self-echo guard: if this trunk talker is one of OUR OWN
-            // local clients on this TG, the audio has looped back over the
-            // bridge/trunk. Drop it entirely so it never reaches ANY local
-            // client -- the originator included, which is crucial for simplex
-            // nodes that would otherwise hear the delayed echo after releasing
-            // PTT. The client's own direct audio is already in the mix. Chain-
-            // safe: at a transit reflector the callsign is not local, so the
-            // audio is relayed on as normal.
-            if (!trunk_cs.empty())
-            {
-                for (ReflectorClient* lc :
-                         TGHandler::instance()->clientsForTG(msg.tg))
-                {
-                    if (lc->callsign() == trunk_cs)
-                    {
-                        return;
-                    }
-                }
-                // ... or one of our satellites talking on a full-duplex TG
-                // (e.g. a PBX caller): its own audio is already in the mix.
-                for (auto& kv : m_satellite_con_map)
-                {
-                    if ((kv.second != nullptr) &&
-                        (kv.second->fdxTalker(msg.tg) == trunk_cs))
-                    {
-                        return;
-                    }
-                }
-            }
-
-            if (TGHandler::instance()->fullDuplexForTG(msg.tg))
-            {
-              // Full-duplex: blend the remote stream into the mixer instead
-              // of the raw single-talker relay, so it mixes with local
-              // talkers and no client ever gets two overlapping Opus streams.
-              feedMeshAudioToMixer(msg.tg, "u:" + addr.toString(),
-                                   msg.audioData(), trunk_cs);
-            }
-            else
-            {
-
-           broadcastUdpMsg(msg,
-   			 ReflectorClient::mkOrFilter(
-      		 ReflectorClient::TgFilter(msg.tg),
-      		 ReflectorClient::mkAndFilter(
-        	 ReflectorClient::TgMonitorFilter(msg.tg),
-        	 ReflectorClient::mkAndFilter(
-          	 ReflectorClient::PassiveObserverFilter(),
-          	 ReflectorClient::EarliestMonitorTalkerFilter(msg.tg)))));
-              
-            }
-            // Send to other BLV trunks. On a full-duplex TG the mixer does it
-            // (onMixReady -> handleOutgoingMix: mix-minus per peer), so the
-            // raw relay would give the next hop a second, interleaved stream.
-            if (!TGHandler::instance()->fullDuplexForTG(msg.tg))
-            {
-              ReflectorTrunkManager::instance()->handleOutgoingAudio_resend_newmsg(msg.tg, msg, addr.toString());
-            }
-
-            std::string trunk_type = ReflectorTrunkManager::instance()->get_trunk_type(addr.toString());
-
-            // GEU Refletor send_to trunks;
-            for (auto* link : m_trunk_links)
-            {
-                std::string trunk_type_link = link->get_trunk_type();
-              //  std::cout << "Packet in " << trunk_type_link << " send " << trunk_type << "\r\n";
-
-                bool should_send = false;
-
-                if (trunk_type.empty() || trunk_type == trunk_type_link)
-                {
-                    should_send = true;
-                }
-                else
-                {
-                    // Parse trunk_type (the CSV one) looking for trunk_type_link
-                    std::string csv = trunk_type + ",";
-                    std::string token;
-                    for (char c : csv)
-                    {
-                        if (c == ',')
-                        {
-                            if (token == trunk_type_link) { should_send = true; break; }
-                            token.clear();
-                        }
-                        else
-                        {
-                            token += c;
-                        }
-                    }
-                }
-
-                if (should_send)
-                {
-                    link->onLocalAudio(msg.tg, msg.audioData());
-                }
-            }
-
-            // Full-duplex TGs reach satellites through the mixer (onMixReady),
-            // so the raw relay would give them a second, overlapping stream.
-            if (!TGHandler::instance()->fullDuplexForTG(msg.tg))
-            {
-              for (auto& kv : m_satellite_con_map)
-              {
-                  kv.second->onParentAudio(msg.tg, msg.audioData());
-              }
-            }
-
-
-
-
-            //Audio send
-
-            return;
+            m_blv_reorder->push(src, msg.tg, seq, msg);
         }
+        else
+        {
+            processBlvTrunkAudio(src, msg);
+        }
+        return;
     }
     if (header_v2a.type() == 140)
     {
@@ -7004,6 +7025,17 @@ void Reflector::on_trunk_udp_data_recived(const IpAddress& addr, uint16_t port, 
         else
         {
             header_v3.ttl--;
+        }
+
+        // Talker stop / flush: first hand on any audio still held in the
+        // reorder buffer for this source and TG, so it is not cut off or
+        // played after the stop.
+        if ((m_blv_reorder != nullptr) &&
+            ((header_v3.talker_status == 1) || (header_v3.talker_status == 5)))
+        {
+            m_blv_reorder->flush(addr.toString(),
+                ReflectorTrunkManager::instance()->get_tg_from_dest_table(
+                    header_v3.tg, addr.toString()));
         }
 
         if (header_v3.talker_status == 2)

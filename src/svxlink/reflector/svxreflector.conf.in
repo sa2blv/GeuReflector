@@ -342,6 +342,13 @@ CERT_CA_HOOK=@SVX_SHARE_INSTALL_DIR@/ca-hook.py
 GatewayId=RF-SE-CORE
 Port=5500
 Peers= SE,NO,DL,SE-1
+# Audio frames are sent with a sequence number per peer and TG. On receive
+# they are put back in order before being relayed: a frame that arrives
+# ahead of a missing one waits at most ReorderMs (ms) for it, then the gap is
+# skipped. Late frames and duplicates are dropped. Adds no delay while frames
+# arrive in order. Frames from older senders (sequence number 0) are passed
+# on directly as before. 0 = off. Default 60, max 500.
+#ReorderMs=60
 
 
 

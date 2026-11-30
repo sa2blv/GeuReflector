@@ -73,6 +73,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 #include "MqttPublisher.h"
 #include "routing_table.hpp"
 #include "ReflectorTrunkManager.h"
+#include "BlvTrunkReorder.h"
  
 
 
@@ -567,6 +568,9 @@ class Reflector : public sigc::trackable
       struct timeval last_seen;  // last TalkerStart/audio from this owner
     };
     std::map<uint32_t, BlvTrunkOwner> m_blv_owner;
+    // Receive-side reorder buffer for BLV trunk audio
+    // ([ReflectorTrunk] ReorderMs, 0 = off).
+    BlvTrunkReorder* m_blv_reorder = nullptr;
     // An owner that has been silent this long is considered gone (lost
     // TalkerStop, dead trunk). Audio frames arrive every ~20-40 ms.
     static constexpr long BLV_OWNER_TIMEOUT_MS   = 3000;
@@ -759,6 +763,9 @@ class Reflector : public sigc::trackable
         std::unique_ptr<ReflectorTrunkManager> trunkMgr;  // trunk 
 
     void on_trunk_udp_data_recived(const IpAddress& addr, uint16_t port,void *buf, int count);
+    // One BLV trunk audio frame, in order (from the reorder buffer, or
+    // directly for senders without sequence numbers). msg.tg is local.
+    void processBlvTrunkAudio(const std::string& src, MsgUdpAudio_trunk& msg);
     void broadcastMsg_from_trunk(const ReflectorUdpMsg& msg);
     std::vector<int> previousTGs_to_message;
     void handleTrunkPtyCmd(const std::string& cmd);
