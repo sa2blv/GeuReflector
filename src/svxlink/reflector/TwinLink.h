@@ -101,6 +101,12 @@ class TwinLink
     void onExternalTrunkTalkerStop(uint32_t tg,
                                    const std::string& peer_id);
 
+    // Mirror TG interest received from external trunk `section` to the
+    // partner (MsgPeerTgInterest with peer_id = section). Older partners
+    // ignore the unknown type silently.
+    void sendTrunkInterest(const std::string& section,
+                           const std::vector<uint32_t>& wire_tgs);
+
     // Called by Reflector when the local node roster changes, to mirror
     // our connected-stations list to the twin partner.
     void onLocalNodeListUpdated(
@@ -175,6 +181,7 @@ class TwinLink
     void clearPartnerRosterIfInactive(void);
     void handleMsgTwinExtTalkerStart(std::istream& is);
     void handleMsgTwinExtTalkerStop(std::istream& is);
+    void handleMsgTrunkInterest(std::istream& is);
     void handleMsgPeerClientConnected(std::istream& is);
     void handleMsgPeerClientDisconnected(std::istream& is);
     void handleMsgPeerClientRx(std::istream& is);

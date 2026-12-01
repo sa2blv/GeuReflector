@@ -16,6 +16,7 @@
 #include <AsyncUdpSocket.h>
 #include <AsyncIpAddress.h>
 #include <AsyncTcpClient.h>
+#include <AsyncDnsLookup.h>
 #include <json/json.h>
 
 
@@ -142,6 +143,13 @@ struct TrunkPeer {
     // Next BLV audio sequence number per TG as sent on the wire (1..65535,
     // 0 is never sent). The receiver uses it to put frames back in order.
     std::map<int, uint16_t> tx_seq;
+
+    // Hostname from config (may be a literal IP). Re-resolved periodically
+    // so a peer whose address changes, or whose DNS was not reachable when
+    // we started, recovers without restarting the reflector.
+    std::string hostname;
+    std::shared_ptr<Async::DnsLookup> dns;
+    int dns_tick = 0;
 
     //    std::shared_ptr Async::TcpClient<> con;
 };
@@ -288,6 +296,10 @@ private:
     std::string m_gatewayId;
     std::vector<std::string>config_peers;
     std::vector<TrunkPeer> peers;
+
+    // Periodic async re-resolve of BLV trunk peer hostnames
+    void refreshPeerAddresses(void);
+    void onPeerDnsResults(size_t idx, Async::DnsLookup& dns);
 
     void  add_peers(const std::string& str);
     int sockfd = -1;                 // socket descriptor

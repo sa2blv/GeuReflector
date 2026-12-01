@@ -375,6 +375,10 @@ bool TrunkLink::initialize(void)
         
         
 
+  // PEER_TALKER_TIMEOUT — seconds without audio from the peer before a
+  // trunk talker is released (default 10, 0 disables).
+  m_cfg.getValue(m_section, "PEER_TALKER_TIMEOUT", m_peer_talker_timeout_s);
+
   // TG_MAP — bidirectional TG remap, syntax "peer:local,peer2:local2"
   std::string tgmap_str;
   if (m_cfg.getValue(m_section, "TG_MAP", tgmap_str) && !tgmap_str.empty())
@@ -631,6 +635,21 @@ Json::Value TrunkLink::statusJson(void) const
   }
   obj["active_talkers"] = talkers;
 
+  // Diagnostics for "PTT/interest sent but no traffic": TGs where we yield
+  // to this peer (our audio is not sent), what the peer asked us to send,
+  // and what we last advertised to it.
+  Json::Value yielded_arr(Json::arrayValue);
+  for (uint32_t tg : m_yielded_tgs) yielded_arr.append(static_cast<Json::UInt>(tg));
+  obj["yielded_tgs"] = yielded_arr;
+  Json::Value pi_arr(Json::arrayValue);
+  for (const auto& kv : m_peer_interested_tgs)
+    pi_arr.append(static_cast<Json::UInt>(kv.first));
+  obj["peer_interested_tgs"] = pi_arr;
+  Json::Value si_arr(Json::arrayValue);
+  for (uint32_t tg : m_last_sent_tg_interest) si_arr.append(static_cast<Json::UInt>(tg));
+  obj["sent_tg_interest"] = si_arr;
+  obj["tg_interest_refresh"] = m_tg_interest_timer.isEnabled();
+
   Json::Value muted_arr(Json::arrayValue);
   for (const auto& cs : m_muted_callsigns) muted_arr.append(cs);
   obj["muted"] = muted_arr;
@@ -702,6 +721,10 @@ void TrunkLink::acceptInboundConnection(Async::FramedTcpConnection* con,
         MsgPeerHello(m_peer_id_config, joinPrefixes(m_local_prefix),
                       m_priority, m_secret));
 
+    // New/re-established session: the peer may have dropped everything it
+    // knew about our interest. Never let the 'unchanged' dedupe skip the
+    // first advertisement after a (re)connect.
+    m_last_sent_tg_interest.clear();
     m_tg_interest_timer.setEnable(true);
     m_reflector->scheduleTgInterestUpdate();
     return;
@@ -756,6 +779,10 @@ void TrunkLink::acceptInboundConnection(Async::FramedTcpConnection* con,
   // Arm the interest-refresh path now that the inbound link is up. The peer
   // can authenticate via the inbound socket alone (outbound may still be
   // pending), so the symmetric trigger to handleMsgPeerHello belongs here.
+  // New/re-established session: the peer may have dropped everything it
+  // knew about our interest. Never let the 'unchanged' dedupe skip the
+  // first advertisement after a (re)connect.
+  m_last_sent_tg_interest.clear();
   m_tg_interest_timer.setEnable(true);
   m_reflector->scheduleTgInterestUpdate();
 } /* TrunkLink::acceptInboundConnection */
@@ -810,6 +837,16 @@ void TrunkLink::onInboundDisconnected(Async::FramedTcpConnection* con,
 void TrunkLink::onLocalTalkerStart(uint32_t tg, const std::string& callsign)
 {
   if (!isActive()) return;
+  // A local node got the TG, so nobody from this peer holds it any more.
+  // A leftover yield (peer's TalkerStop lost) would otherwise silently drop
+  // every audio frame of this and all later PTTs toward this peer.
+  if (m_yielded_tgs.count(tg) &&
+      !TGHandler::instance()->hasTrunkTalker(tg))
+  {
+    geulog::warn("trunk", "[", m_section, "] Clearing stale yield on TG #",
+                 tg, " (peer TalkerStop was lost)");
+    m_yielded_tgs.erase(tg);
+  }
   uint32_t rtg = m_reflector->aliasToRoute(tg);   // short -> long for the mesh
   if (isBlacklisted(rtg) || !isAllowed(rtg)) return;
   bool mapped = m_tg_map_out.count(rtg) > 0;
@@ -936,6 +973,14 @@ void TrunkLink::onDisconnected(TcpConnection* con,
   if (m_inbound_con == nullptr)
   {
     m_heartbeat_timer.setEnable(false);
+  }
+
+  // If the inbound is gone too, no TalkerStop can ever arrive for TGs the
+  // peer held — release them now (previously only the inbound path did
+  // this, so an outbound-only drop left the TG locked until restart).
+  if (!isActive())
+  {
+    clearPeerTalkerState();
   }
 
   // Emit after state is cleared so isActive()-based cleanup in consumers
@@ -1090,6 +1135,10 @@ void TrunkLink::handleMsgPeerHello(std::istream& is, bool is_inbound)
   // Reflector for a fresh local snapshot so we can advertise immediately
   // (the receiver registers our interest only after receiving a frame, so
   // the new peer needs the first send before any client transmits).
+  // New/re-established session: the peer may have dropped everything it
+  // knew about our interest. Never let the 'unchanged' dedupe skip the
+  // first advertisement after a (re)connect.
+  m_last_sent_tg_interest.clear();
   m_tg_interest_timer.setEnable(true);
   m_reflector->scheduleTgInterestUpdate();
 } /* TrunkLink::handleMsgPeerHello */
@@ -1143,6 +1192,7 @@ void TrunkLink::handleMsgPeerTalkerStart(std::istream& is)
   }
 
   m_peer_active_tgs.insert(local_tg);
+  m_peer_tg_last_rx[local_tg] = std::chrono::steady_clock::now();
   m_peer_interested_tgs[local_tg] = std::time(nullptr);
   TGHandler::instance()->setTrunkTalkerForTGViaPeer(deliver_tg, msg.callsign(),
                                                     peerId());
@@ -1188,6 +1238,7 @@ void TrunkLink::handleMsgPeerTalkerStop(std::istream& is)
 
   m_yielded_tgs.erase(deliver_tg);
   m_peer_active_tgs.erase(local_tg);
+  m_peer_tg_last_rx.erase(local_tg);
   TGHandler::instance()->clearTrunkTalkerForTG(deliver_tg);
   m_reflector->notifyExternalTrunkTalkerStop(deliver_tg, m_section);
 
@@ -1225,11 +1276,16 @@ void TrunkLink::handleMsgPeerAudio(std::istream& is)
 
   uint32_t deliver_tg = m_reflector->aliasToLocal(local_tg);
 
-  // Only forward audio if this peer has claimed the TG via TalkerStart
-  if (m_peer_active_tgs.find(local_tg) == m_peer_active_tgs.end())
+  // Only forward audio if this peer has claimed the TG via TalkerStart —
+  // or, when we started listening in the middle of its over and so never
+  // got that TalkerStart, if the TG is free and we can adopt it.
+  if (m_peer_active_tgs.find(local_tg) == m_peer_active_tgs.end() &&
+      !adoptImplicitPeerTalker(local_tg, deliver_tg))
   {
     return;
   }
+  // Peer talker is alive (also when muted — mute must not trigger expiry)
+  m_peer_tg_last_rx[local_tg] = std::chrono::steady_clock::now();
 
   // PTY-driven mute: drop audio if the current peer talker is muted
   std::string cs = TGHandler::instance()->trunkTalkerForTG(deliver_tg);
@@ -1460,7 +1516,11 @@ void TrunkLink::heartbeatTick(Async::Timer* t)
       {
         geulog::error("trunk", "[", m_section, "] Paired outbound #", i,
                       " heartbeat timeout");
-        m_ob_cons[i]->disconnect();
+        FramedTcpClient* client = m_ob_cons[i];
+        client->disconnect();
+        // No disconnected signal after a manual disconnect — clean up here.
+        onPairedOutboundDisconnected(client, nullptr,
+                                     TcpConnection::DR_ORDERED_DISCONNECT);
         // TcpPrioClient parks in StateDisconnected after a manual disconnect
         // and won't auto-retry; re-arm explicitly so the link recovers.
         m_ob_cons[i]->connect();
@@ -1474,6 +1534,7 @@ void TrunkLink::heartbeatTick(Async::Timer* t)
 
     // Per-host paired inbound heartbeat (D3)
     bool any_ib_connected = false;
+    std::vector<Async::FramedTcpConnection*> dead_ib;
     for (size_t i = 0; i < m_ib_cons.size(); ++i)
     {
       if (m_ib_states[i].hb_rx_cnt == 0)
@@ -1489,7 +1550,7 @@ void TrunkLink::heartbeatTick(Async::Timer* t)
       {
         geulog::error("trunk", "[", m_section, "] Paired inbound #", i,
                       " heartbeat timeout");
-        m_ib_cons[i]->disconnect();
+        dead_ib.push_back(m_ib_cons[i]);
       }
       else if (m_ib_states[i].hb_rx_cnt <= 5)
       {
@@ -1497,6 +1558,17 @@ void TrunkLink::heartbeatTick(Async::Timer* t)
                       " heartbeat rx countdown: ", m_ib_states[i].hb_rx_cnt);
       }
     }
+    // disconnect() emits no signal: without this the dead entry stayed in
+    // m_ib_cons with hello_received=true forever (isInboundReady() lied).
+    for (auto* dead : dead_ib)
+    {
+      dead->disconnect();
+      m_reflector->forgetInboundTrunkConnection(dead);
+      onPairedInboundDisconnected(
+          dead, Async::FramedTcpConnection::DR_ORDERED_DISCONNECT);
+    }
+
+    expireStalePeerTalkers();
 
     // Prune expired peer interest entries
     time_t now = std::time(nullptr);
@@ -1530,6 +1602,9 @@ void TrunkLink::heartbeatTick(Async::Timer* t)
     {
       geulog::error("trunk", "[", m_section, "] Outbound heartbeat timeout");
       m_con.disconnect();
+      // disconnect() does not emit the disconnected signal, so run the
+      // cleanup ourselves (hello state, peer talkers, MQTT/Redis state).
+      onDisconnected(nullptr, TcpConnection::DR_ORDERED_DISCONNECT);
       // TcpPrioClient parks in StateDisconnected after a manual disconnect
       // and won't auto-retry; re-arm explicitly so the link recovers.
       m_con.connect();
@@ -1571,6 +1646,8 @@ void TrunkLink::heartbeatTick(Async::Timer* t)
                     m_ib_hb_rx_cnt);
     }
   }
+
+  expireStalePeerTalkers();
 
   // Prune expired peer interest entries
   time_t now = std::time(nullptr);
@@ -1623,7 +1700,7 @@ bool TrunkLink::isInboundReady(void) const
   {
     for (size_t i = 0; i < m_ib_cons.size(); ++i)
     {
-      if (m_ib_states[i].hello_received)
+      if (m_ib_states[i].hello_received && m_ib_cons[i]->isConnected())
         return true;
     }
     return false;
@@ -1764,7 +1841,11 @@ void TrunkLink::onPairedInboundDisconnected(Async::FramedTcpConnection* con,
   m_ib_states.erase(m_ib_states.begin() + idx);
   // Reflector owns the connection object — do NOT delete it here.
 
-  if (!isActive()) m_partner_nodes.clear();
+  if (!isActive())
+  {
+    clearPeerTalkerState();
+    m_partner_nodes.clear();
+  }
 } /* TrunkLink::onPairedInboundDisconnected */
 
 
@@ -1810,7 +1891,11 @@ void TrunkLink::onPairedOutboundDisconnected(FramedTcpClient* client,
     m_sticky_ob_idx = (idx + 1) % m_ob_cons.size();
   }
 
-  if (!isActive()) m_partner_nodes.clear();
+  if (!isActive())
+  {
+    clearPeerTalkerState();
+    m_partner_nodes.clear();
+  }
   // TcpPrioClient auto-reconnects; sticky may switch back here next send.
 } /* TrunkLink::onPairedOutboundDisconnected */
 
@@ -1880,6 +1965,10 @@ void TrunkLink::onPairedOutboundFrame(FramedTcpClient* client,
                    " hello received (peer='", msg.id(),
                    "' priority=", msg.priority(), " authenticated)");
 
+      // New/re-established session: the peer may have dropped everything it
+      // knew about our interest. Never let the 'unchanged' dedupe skip the
+      // first advertisement after a (re)connect.
+      m_last_sent_tg_interest.clear();
       m_tg_interest_timer.setEnable(true);
       m_reflector->scheduleTgInterestUpdate();
       break;
@@ -1923,20 +2012,90 @@ void TrunkLink::onPairedOutboundFrame(FramedTcpClient* client,
 } /* TrunkLink::onPairedOutboundFrame */
 
 
-void TrunkLink::clearPeerTalkerState(void)
+void TrunkLink::releasePeerTalker(uint32_t local_tg)
 {
+  const uint32_t deliver_tg = m_reflector->aliasToLocal(local_tg);
+
+  m_peer_active_tgs.erase(local_tg);
+  m_peer_tg_last_rx.erase(local_tg);
+  m_yielded_tgs.erase(deliver_tg);
+
+  // Only clear the TG if it is still ours — another peer may have taken
+  // it over since (setTrunkTalkerForTGViaPeer records the owner).
+  TGHandler* h = TGHandler::instance();
+  const std::string owner = h->peerIdForTG(deliver_tg);
+  if (h->hasTrunkTalker(deliver_tg) && (owner.empty() || owner == peerId()))
+  {
+    h->clearTrunkTalkerForTG(deliver_tg);
+  }
+  m_reflector->notifyExternalTrunkTalkerStop(deliver_tg, m_section);
+
+  // Tell the rest of the mesh. Without this a multi-hop reflector that got
+  // the TalkerStart relayed through us keeps the TG locked forever when
+  // this link drops in the middle of an over.
+  if (m_reflector->shouldRelayInbound(local_tg))
+  {
+    m_reflector->forwardTrunkFlushToOtherTrunks(this, local_tg);
+    m_reflector->forwardTrunkTalkerStopToOtherTrunks(this, local_tg);
+  }
+} /* TrunkLink::releasePeerTalker */
+
+
+void TrunkLink::expireStalePeerTalkers(void)
+{
+  if (m_peer_talker_timeout_s == 0 || m_peer_active_tgs.empty()) return;
+
+  const auto now = std::chrono::steady_clock::now();
+  const auto limit = std::chrono::seconds(m_peer_talker_timeout_s);
+  std::vector<uint32_t> stale;
   for (uint32_t tg : m_peer_active_tgs)
   {
-    uint32_t deliver_tg = m_reflector->aliasToLocal(tg);
-    TGHandler::instance()->clearTrunkTalkerForTG(deliver_tg);
-    m_reflector->notifyExternalTrunkTalkerStop(deliver_tg, m_section);
+    auto it = m_peer_tg_last_rx.find(tg);
+    if (it == m_peer_tg_last_rx.end() || (now - it->second) > limit)
+    {
+      stale.push_back(tg);
+    }
+  }
+  for (uint32_t tg : stale)
+  {
+    geulog::warn("trunk", "[", m_section, "] No audio from peer on TG #", tg,
+                 " for ", m_peer_talker_timeout_s,
+                 "s — releasing stale trunk talker");
+    releasePeerTalker(tg);
+  }
+} /* TrunkLink::expireStalePeerTalkers */
+
+
+void TrunkLink::clearPeerTalkerState(void)
+{
+  // Copy: releasePeerTalker() erases from m_peer_active_tgs.
+  const std::set<uint32_t> tgs = m_peer_active_tgs;
+  for (uint32_t tg : tgs)
+  {
+    releasePeerTalker(tg);
   }
   m_peer_active_tgs.clear();
+  m_peer_tg_last_rx.clear();
   m_yielded_tgs.clear();
-  m_peer_interested_tgs.clear();
-  m_last_sent_tg_interest.clear();
-  m_tg_interest_timer.setEnable(false);
-  m_tg_interest_debounce.setEnable(false);
+
+  // Only tear down the TG-interest machinery when the link is fully down.
+  // Previously this ran on every inbound drop, even while the outbound was
+  // still up and authenticated; the 60 s refresh then stayed disabled until
+  // the next hello, the peer's interest entries for us expired after 600 s
+  // and monitored TGs silently stopped flowing until a restart.
+  if (!isActive())
+  {
+    m_peer_interested_tgs.clear();
+    m_last_sent_tg_interest.clear();
+    m_tg_interest_timer.setEnable(false);
+    m_tg_interest_debounce.setEnable(false);
+  }
+  else
+  {
+    // Force a fresh advertisement on the surviving connection.
+    m_last_sent_tg_interest.clear();
+    m_reflector->scheduleTgInterestUpdate();
+  }
 } /* TrunkLink::clearPeerTalkerState */
 
 
@@ -1950,16 +2109,14 @@ void TrunkLink::handleMsgPeerTgInterest(std::istream& is)
     return;
   }
 
-  const time_t now = std::time(nullptr);
-  for (uint32_t wire_tg : msg.tgs())
-  {
-    // Translate the peer's TG numbering into ours; existing entries in
-    // m_peer_interested_tgs (populated by talker activity at lines ~1025
-    // and ~1115) are keyed in local numbering, so we must match.
-    const uint32_t local_tg = mapTgIn(wire_tg);
-    if (local_tg == 0) continue;
-    m_peer_interested_tgs[local_tg] = now;
-  }
+  applyPeerInterest(msg.tgs());
+
+  // Twin pair: a PAIRED=1 peer only sends to ONE of the twins (its sticky
+  // socket). Mirror to the partner so talkers on the partner are forwarded
+  // to this peer as well — otherwise nodes on the "other" twin are never
+  // heard by the peer's passive listeners, and after a failover the twin
+  // that lost the sticky socket goes silent toward the peer for good.
+  m_reflector->forwardTrunkInterestToTwin(m_section, msg.tgs());
 
   geulog::debug("trunk", m_section,
                 ": rx MsgPeerTgInterest count=", msg.tgs().size(),
@@ -1972,6 +2129,92 @@ void TrunkLink::handleMsgPeerTgInterest(std::istream& is)
   // up the new aggregate via buildOutgoingTgInterest().
   m_reflector->scheduleTgInterestUpdate();
 } /* TrunkLink::handleMsgPeerTgInterest */
+
+
+void TrunkLink::applyPeerInterest(const std::vector<uint32_t>& wire_tgs)
+{
+  const time_t now = std::time(nullptr);
+  std::vector<uint32_t> newly;
+  for (uint32_t wire_tg : wire_tgs)
+  {
+    // Translate the peer's TG numbering into ours; existing entries in
+    // m_peer_interested_tgs (populated by talker activity) are keyed in
+    // local numbering, so we must match.
+    const uint32_t local_tg = mapTgIn(wire_tg);
+    if (local_tg == 0) continue;
+    if (!isPeerInterestedTG(local_tg)) newly.push_back(local_tg);
+    m_peer_interested_tgs[local_tg] = now;
+  }
+  for (uint32_t tg : newly)
+  {
+    catchUpTalkerStart(tg);
+  }
+} /* TrunkLink::applyPeerInterest */
+
+
+void TrunkLink::catchUpTalkerStart(uint32_t local_tg)
+{
+  if (!isActive()) return;
+  const uint32_t deliver_tg = m_reflector->aliasToLocal(local_tg);
+  TGHandler* h = TGHandler::instance();
+  if (h->fullDuplexForTG(deliver_tg)) return;   // mixer path, no talker lock
+
+  std::string cs;
+  if (ReflectorClient* t = h->talkerForTG(deliver_tg))
+  {
+    cs = t->callsign();                           // a local node is talking
+  }
+  else if (h->hasTrunkTalker(deliver_tg) &&
+           h->peerIdForTG(deliver_tg) != peerId() &&
+           m_reflector->shouldRelayInbound(local_tg))
+  {
+    cs = h->trunkTalkerForTG(deliver_tg);         // relayed from another peer
+  }
+  if (cs.empty()) return;
+
+  geulog::info("trunk", m_section, ": peer joined TG #", deliver_tg,
+               " mid-over — sending TalkerStart for ", cs);
+  onLocalTalkerStart(deliver_tg, cs);
+} /* TrunkLink::catchUpTalkerStart */
+
+
+bool TrunkLink::adoptImplicitPeerTalker(uint32_t local_tg, uint32_t deliver_tg)
+{
+  TGHandler* h = TGHandler::instance();
+  if (h->fullDuplexForTG(deliver_tg)) return false;
+  if (h->talkerForTG(deliver_tg) != nullptr) return false;  // local talker
+  if (h->hasTrunkTalker(deliver_tg) && h->peerIdForTG(deliver_tg) != peerId())
+  {
+    return false;                                 // held by another peer
+  }
+  if (m_yielded_tgs.count(deliver_tg)) return false;
+
+  // The callsign is unknown (we missed the TalkerStart): show the peer.
+  // The real TalkerStop at the end of the over, or PEER_TALKER_TIMEOUT,
+  // releases it as usual.
+  const std::string cs = peerId();
+  geulog::info("trunk", m_section, ": audio on TG #", deliver_tg,
+               " without TalkerStart (joined mid-over) — accepting");
+  m_peer_active_tgs.insert(local_tg);
+  m_peer_tg_last_rx[local_tg] = std::chrono::steady_clock::now();
+  m_peer_interested_tgs[local_tg] = std::time(nullptr);
+  h->setTrunkTalkerForTGViaPeer(deliver_tg, cs, peerId());
+  m_reflector->notifyExternalTrunkTalkerStart(deliver_tg, m_section, cs);
+  if (m_reflector->shouldRelayInbound(local_tg))
+  {
+    m_reflector->forwardTrunkTalkerStartToOtherTrunks(this, local_tg, cs);
+  }
+  return true;
+} /* TrunkLink::adoptImplicitPeerTalker */
+
+
+void TrunkLink::applyInterestFromTwin(const std::vector<uint32_t>& wire_tgs)
+{
+  applyPeerInterest(wire_tgs);
+  geulog::debug("trunk", m_section, ": interest via twin count=",
+                wire_tgs.size());
+  m_reflector->scheduleTgInterestUpdate();
+} /* TrunkLink::applyInterestFromTwin */
 
 
 void TrunkLink::onTgInterestTimer(Async::Timer*)
@@ -2051,7 +2294,35 @@ void TrunkLink::sendTgInterest(bool force)
     wire_tgs.push_back(mapTgOut(tg));
   }
 
-  sendMsg(MsgPeerTgInterest(m_peer_id_config, wire_tgs));
+  const MsgPeerTgInterest imsg(m_peer_id_config, wire_tgs);
+  if (m_paired)
+  {
+    // Interest is per-twin state on the receiving side, and sendMsg() only
+    // reaches the sticky twin. Send it on every live socket so both twins
+    // know what we want (duplicates are harmless — it only refreshes TTLs).
+    bool sent = false;
+    for (size_t i = 0; i < m_ob_cons.size(); ++i)
+    {
+      if (m_ob_cons[i]->isConnected() && m_ob_states[i].hello_received)
+      {
+        sendMsgOnPairedOutbound(i, imsg);
+        sent = true;
+      }
+    }
+    for (size_t i = 0; i < m_ib_cons.size(); ++i)
+    {
+      if (m_ib_cons[i]->isConnected() && m_ib_states[i].hello_received)
+      {
+        sendMsgOnPairedInbound(i, imsg);
+        sent = true;
+      }
+    }
+    if (!sent) return;
+  }
+  else
+  {
+    sendMsg(imsg);
+  }
   m_last_sent_tg_interest = std::move(outgoing);
 
   geulog::debug("trunk", m_section,
@@ -2250,6 +2521,9 @@ std::string TrunkLink::statusLine(void) const
     << " ob=" << (isOutboundReady() ? "up" : "down")
     << " ib=" << (isInboundReady()  ? "up" : "down")
     << " active_tgs=" << m_peer_active_tgs.size()
+    << " yielded=" << m_yielded_tgs.size()
+    << " peer_interest=" << m_peer_interested_tgs.size()
+    << " sent_interest=" << m_last_sent_tg_interest.size()
     << " muted=" << m_muted_callsigns.size()
     << (m_blacklist_filter.empty() ? "" : " [blacklist]")
     << (m_allow_filter.empty()     ? "" : " [allow]")

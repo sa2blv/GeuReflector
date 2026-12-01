@@ -347,6 +347,27 @@ void TwinLink::onExternalTrunkTalkerStop(uint32_t tg,
 } /* TwinLink::onExternalTrunkTalkerStop */
 
 
+void TwinLink::sendTrunkInterest(const std::string& section,
+                                 const std::vector<uint32_t>& wire_tgs)
+{
+  if (!isActive()) return;
+  sendMsg(MsgPeerTgInterest(section, wire_tgs));
+} /* TwinLink::sendTrunkInterest */
+
+
+void TwinLink::handleMsgTrunkInterest(std::istream& is)
+{
+  MsgPeerTgInterest msg;
+  if (!msg.unpack(is))
+  {
+    geulog::error("twin", "TWIN: Failed to unpack MsgPeerTgInterest");
+    return;
+  }
+  // Applied without re-mirroring, so no loop back to the partner.
+  m_reflector->applyTwinTrunkInterest(msg.peerId(), msg.tgs());
+} /* TwinLink::handleMsgTrunkInterest */
+
+
 void TwinLink::onLocalNodeListUpdated(
     const std::vector<MsgPeerNodeList::NodeEntry>& nodes)
 {
@@ -506,6 +527,9 @@ void TwinLink::onFrameReceived(FramedTcpConnection* con,
       break;
     case MsgTwinExtTalkerStop::TYPE:
       handleMsgTwinExtTalkerStop(ss);
+      break;
+    case MsgPeerTgInterest::TYPE:
+      handleMsgTrunkInterest(ss);
       break;
     case MsgPeerClientConnected::TYPE:
       handleMsgPeerClientConnected(ss);

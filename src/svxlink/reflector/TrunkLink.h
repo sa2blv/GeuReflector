@@ -35,6 +35,7 @@ Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 
 #include <set>
 #include <map>
+#include <chrono>
 #include <string>
 #include <vector>
 #include <sigc++/sigc++.h>
@@ -175,6 +176,9 @@ class TrunkLink : public sigc::trackable
     // before sending. Coalesces multiple calls within the debounce window.
     void scheduleTgInterestRefresh(const std::set<uint32_t>& local_interest);
 
+    // Twin pair: interest the external peer sent to our partner twin.
+    void applyInterestFromTwin(const std::vector<uint32_t>& wire_tgs);
+
     // PTY-driven controls
     void muteCallsign(const std::string& callsign)
     {
@@ -236,6 +240,14 @@ class TrunkLink : public sigc::trackable
     std::set<uint32_t>  m_yielded_tgs;
     // TGs currently held by this specific trunk peer (for scoped cleanup)
     std::set<uint32_t>  m_peer_active_tgs;
+    // Last time we saw TalkerStart/Audio from the peer for each TG in
+    // m_peer_active_tgs. A trunk talker that goes silent for longer than
+    // m_peer_talker_timeout_s is released, so a lost TalkerStop (network
+    // error, half-open socket, dropped relay hop) can never lock a TG
+    // until the reflector is restarted. Same idea as TALKER_AUDIO_TIMEOUT
+    // for local talkers and BLV_OWNER_TIMEOUT_MS for BLV trunks.
+    std::map<uint32_t, std::chrono::steady_clock::time_point> m_peer_tg_last_rx;
+    unsigned            m_peer_talker_timeout_s = 10;
 
     // Most recent MsgPeerNodeList we received from the peer, sanitized.
     // Surfaced in statusJson() so /status can attribute nodes to a peer.
@@ -311,6 +323,14 @@ class TrunkLink : public sigc::trackable
     void handleMsgPeerHeartbeat(void);
     void handleMsgPeerNodeList(std::istream& is);
     void handleMsgPeerTgInterest(std::istream& is);
+    void applyPeerInterest(const std::vector<uint32_t>& wire_tgs);
+    // Peer became interested in a TG while someone is already talking on
+    // it here: send the TalkerStart it missed, so its audio is not dropped
+    // for the rest of the over.
+    void catchUpTalkerStart(uint32_t local_tg);
+    // Receiver side of the same: audio from this peer on a TG it never sent
+    // TalkerStart for (it joined mid-over). Adopt it if the TG is free.
+    bool adoptImplicitPeerTalker(uint32_t local_tg, uint32_t deliver_tg);
 
     // force=true bypasses skip-when-unchanged so the periodic 60 s
     // heartbeat refreshes the receiver's m_peer_interested_tgs TTL.
@@ -327,6 +347,13 @@ class TrunkLink : public sigc::trackable
     void sendMsgOnInbound(const ReflectorMsg& msg);
     void heartbeatTick(Async::Timer* t);
     void clearPeerTalkerState(void);
+    // Release one TG held by this peer: clear the trunk talker (only if it
+    // is still attributed to this peer), drop yield/active state and relay
+    // flush + TalkerStop to the other trunks so downstream reflectors are
+    // not left with a stuck talker either.
+    void releasePeerTalker(uint32_t local_tg);
+    // Release peer talkers that have been silent for too long.
+    void expireStalePeerTalkers(void);
 
     // PAIRED mode: per-host outbound client handlers (D2)
     void onPairedOutboundConnected(FramedTcpClient* client);

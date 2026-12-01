@@ -980,6 +980,7 @@ void ReflectorClient::handleSelectTG(std::istream& is)
     if (m_reflector != nullptr)
     {
       m_reflector->announceNodeTgChanged(this);
+      m_reflector->scheduleNodeListBroadcast();
     }
   }
 } /* ReflectorClient::handleSelectTG */
@@ -1024,6 +1025,10 @@ void ReflectorClient::handleTgMonitor(std::istream& is)
   }
 
   setMonitoredTGs(tgs);
+  if (m_reflector != nullptr)
+  {
+    m_reflector->scheduleNodeListBroadcast();
+  }
 } /* ReflectorClient::handleTgMonitor */
 
 

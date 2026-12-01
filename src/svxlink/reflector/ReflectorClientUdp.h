@@ -13,6 +13,12 @@ public:
     ReflectorClientUdp(const std::string& host, int udpPort, int tcpPort);
     ~ReflectorClientUdp();
 
+    // (Re)point the client at a new IPv4 address. Returns false (and makes
+    // the client a no-op sender) if the address is empty/invalid.
+    bool setHost(const std::string& host);
+    const std::string& host(void) const { return m_host; }
+    bool isValid(void) const { return m_valid; }
+
     // UDP
     void sendControl(const std::string& msg);
     void sendUdp(const void *buf, size_t len);
@@ -27,6 +33,7 @@ public:
 
 private:
     std::string m_host;
+    bool m_valid{false};
     int m_udpPort;
     int m_tcpPort;
 

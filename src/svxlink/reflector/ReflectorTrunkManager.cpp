@@ -158,6 +158,8 @@ void  ReflectorTrunkManager::Heartbeat_send()
     ReflectorUdpMsgV2 header1(msg.type(), 10,
         10 & 0xffff);
 
+    refreshPeerAddresses();
+
     for (auto& peer : peers)
     {
 
@@ -208,6 +210,86 @@ void  ReflectorTrunkManager::Heartbeat_send()
     }
     return;
 }
+
+void ReflectorTrunkManager::refreshPeerAddresses(void)
+{
+    // Called from Heartbeat_send() every 5 s. Re-resolve every 60 s, or on
+    // every tick while the peer has no usable address. Async::DnsLookup is
+    // non-blocking, so a dead DNS server during a network outage does not
+    // stall audio processing.
+    static const int DNS_REFRESH_TICKS = 12;
+    for (size_t i = 0; i < peers.size(); ++i)
+    {
+        TrunkPeer& peer = peers[i];
+        if (peer.hostname.empty())
+            continue;
+
+        in_addr a4{};
+        if (inet_pton(AF_INET, peer.hostname.c_str(), &a4) == 1)
+            continue;  // literal IPv4 — nothing to resolve
+
+        const bool valid = peer.client && peer.client->isValid();
+        if (valid && (++peer.dns_tick < DNS_REFRESH_TICKS))
+            continue;
+        peer.dns_tick = 0;
+
+        if (!peer.dns)
+        {
+            peer.dns = std::make_shared<Async::DnsLookup>();
+            peer.dns->resultsReady.connect(
+                [this, i](Async::DnsLookup& d) { onPeerDnsResults(i, d); });
+        }
+        if (!peer.dns->isPending())
+        {
+            peer.dns->lookup(peer.hostname);
+        }
+    }
+} /* ReflectorTrunkManager::refreshPeerAddresses */
+
+
+void ReflectorTrunkManager::onPeerDnsResults(size_t idx, Async::DnsLookup& d)
+{
+    if (idx >= peers.size())
+        return;
+    TrunkPeer& peer = peers[idx];
+    if (d.lookupFailed())
+        return;  // keep the old address and try again later
+
+    std::string new_ip;
+    for (const auto& addr : d.addresses())
+    {
+        if (!addr.isEmpty())
+        {
+            new_ip = addr.toString();
+            break;
+        }
+    }
+    if (new_ip.empty() || new_ip == peer.host)
+        return;
+
+    std::cout << "[ReflectorTrunk] " << peer.name << ": address for '"
+        << peer.hostname << "' changed " << (peer.host.empty() ? "(none)" : peer.host)
+        << " -> " << new_ip << std::endl;
+
+    // Incoming packets are matched on peer.host (is_ip_allowed / get_key /
+    // Heartbeat_recive), so both directions follow the new address.
+    peer.host = new_ip;
+    if (peer.client)
+        peer.client->setHost(new_ip);
+    peer.heartbeat_recived_nr_old = peer.heartbeat_recived_nr;
+    peer.heartbeat_send_nr_old = peer.heartbeat_send_nr;
+
+    // Ask the peer to resend its TG filter to us, same as after a restart.
+    const std::string hello = "hello\r\n";
+    if (peer.client)
+    {
+        if (peer.Crypt_key != "")
+            peer.client->sendUdp_crypt(hello.data(), hello.size(), peer.Crypt_key);
+        else
+            peer.client->sendUdp(hello.data(), hello.size());
+    }
+} /* ReflectorTrunkManager::onPeerDnsResults */
+
 
 void ReflectorTrunkManager::init()
 {
@@ -267,7 +349,14 @@ void ReflectorTrunkManager::init()
 
 
         m_cfg->getValue(ss.str(), "Host", hostStr);
+        peer.hostname = hostStr;
         peer.host = hostnameToIp(hostStr);
+        if (peer.host.empty())
+        {
+            std::cerr << "[ReflectorTrunk] Warning: could not resolve host '"
+                << hostStr << "' for " << peer.name
+                << " — will keep retrying" << std::endl;
+        }
 
         std::string key_str;
         // Läs värden från config
@@ -1187,7 +1276,7 @@ std::string ReflectorTrunkManager::hostnameToIp(const std::string& host) {
 
     // 2. Resolve hostname
     addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;      // IPv4 or IPv6
+    hints.ai_family = AF_INET;        // ReflectorClientUdp is IPv4-only
     hints.ai_socktype = SOCK_STREAM;
 
     addrinfo* res = nullptr;

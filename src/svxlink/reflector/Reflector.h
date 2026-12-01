@@ -231,6 +231,10 @@ class Reflector : public sigc::trackable
     // A client selected another TG: resets its announce feedback counters.
     void announceNodeTgChanged(ReflectorClient *client);
 
+    // A local node selected / started monitoring / left a TG: send the BLV
+    // node list (msg 133) now instead of at the next 10 s tick (debounced).
+    void scheduleNodeListBroadcast(void);
+
     /**
      * @brief   QSY all users of a talk group to another one
      * @param   from_tg The talk group to leave
@@ -355,6 +359,14 @@ class Reflector : public sigc::trackable
     void forwardTrunkAudioToTwin(uint32_t tg,
                                   const std::vector<uint8_t>& audio);
     void forwardTrunkFlushToTwin(uint32_t tg);
+
+    // Twin pair: TG interest that an external (PAIRED=1) peer sent to ONE
+    // twin is mirrored to the partner, so the partner forwards its own local
+    // talkers to that peer too. Wire TG numbering, keyed by trunk section.
+    void forwardTrunkInterestToTwin(const std::string& section,
+                                    const std::vector<uint32_t>& wire_tgs);
+    void applyTwinTrunkInterest(const std::string& section,
+                                const std::vector<uint32_t>& wire_tgs);
 
     RedisStore* redisStore(void) const { return m_redis; }
     MqttPublisher* mqtt(void) const { return m_mqtt; }
@@ -772,6 +784,8 @@ class Reflector : public sigc::trackable
 
     Async::Timer* timer_heartbeat_trunk;
     Async::Timer* timer_brodcast_trunk;
+    Async::Timer* m_nodelist_debounce = nullptr;
+    void onNodeListDebounce(Async::Timer*);
     Async::Timer* timmer_send_intresstedtg;
     void send_heartbeat_trunk(Timer* t);
 

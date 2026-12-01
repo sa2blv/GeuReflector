@@ -211,6 +211,10 @@ CERT_CA_HOOK=@SVX_SHARE_INSTALL_DIR@/ca-hook.py
 # that actually owns those TGs. BLACKLIST_TGS still vetoes regardless.
 #ROUTABLE_PREFIXES=263        # backbone transit toward 263
 #ROUTABLE_PREFIXES=*          # regional leaf default route via this uplink
+# Seconds without audio from the peer before its talker on a TG is released
+# (protects against a TalkerStop lost to a network error locking the TG).
+# Default 10, 0 disables.
+#PEER_TALKER_TIMEOUT=10
 
 ###############################################################################
 # Twin (HA-pair) link â€” see docs/TWIN_PROTOCOL.md

@@ -42,10 +42,6 @@ ReflectorClientUdp::ReflectorClientUdp(
     m_udpAddr.sin_family = AF_INET;
     m_udpAddr.sin_port = htons(udpPort);
 
-    if (inet_pton(AF_INET, host.c_str(), &m_udpAddr.sin_addr) <= 0) {
-        throw std::runtime_error("Invalid UDP IP address");
-    }
-
     // ---------- TCP SOCKET ----------
     m_tcpSockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (m_tcpSockfd < 0) {
@@ -57,9 +53,28 @@ ReflectorClientUdp::ReflectorClientUdp(
     m_tcpAddr.sin_family = AF_INET;
     m_tcpAddr.sin_port = htons(tcpPort);
 
-    if (inet_pton(AF_INET, host.c_str(), &m_tcpAddr.sin_addr) <= 0) {
-        throw std::runtime_error("Invalid TCP IP address");
+    // An unresolved/empty host (DNS not up yet at boot) is no longer fatal:
+    // the client stays idle until setHost() gives it a valid address.
+    if (!setHost(host)) {
+        std::cerr << "*** WARNING: BLV trunk peer address '" << host
+                  << "' is not a valid IPv4 address yet — will retry"
+                  << std::endl;
     }
+}
+
+
+bool ReflectorClientUdp::setHost(const std::string& host)
+{
+    in_addr a{};
+    if (host.empty() || inet_pton(AF_INET, host.c_str(), &a) != 1) {
+        m_valid = false;
+        return false;
+    }
+    m_host = host;
+    m_udpAddr.sin_addr = a;
+    m_tcpAddr.sin_addr = a;
+    m_valid = true;
+    return true;
 }
 
 ReflectorClientUdp::~ReflectorClientUdp() {
@@ -72,6 +87,7 @@ ReflectorClientUdp::~ReflectorClientUdp() {
 //
 
 void ReflectorClientUdp::sendControl(const std::string& msg) {
+    if (!m_valid) return;
     ssize_t n = sendto(
         m_udpSockfd,
         msg.data(),
@@ -126,6 +142,7 @@ std::vector<unsigned char> ReflectorClientUdp::encryptAES(
 
 void ReflectorClientUdp::sendUdp(const void *buf, size_t len)
 {
+    if (!m_valid) return;
 
     ssize_t n = sendto(
         m_udpSockfd,
@@ -143,6 +160,7 @@ void ReflectorClientUdp::sendUdp(const void *buf, size_t len)
 }
 void ReflectorClientUdp::sendUdp_crypt(const void* buf,size_t len,const std::string& key)
 {
+    if (!m_valid) return;
     auto encrypted = encryptAES(buf, len, key);
 
     ssize_t n = sendto(

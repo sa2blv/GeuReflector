@@ -459,6 +459,7 @@ Reflector::~Reflector(void)
     delete timer_heartbeat_trunk;
     delete timer_brodcast_trunk;
     delete timmer_send_intresstedtg;
+    delete m_nodelist_debounce;
     ExternaConfigFetcher::instance()->stop();
     delete ExternaConfigFetcher::instance();
       
@@ -751,6 +752,12 @@ bool Reflector::initialize(Async::Config &cfg)
 
     timer_brodcast_trunk = new Timer(10000, Timer::TYPE_PERIODIC);
     timer_brodcast_trunk->expired.connect(mem_fun(*this, &Reflector::Brodcast_list_to_peer_routing_T));
+
+    // Node list also goes out 300 ms after a local node changes TG, so the
+    // peers (and the GEU owners behind them) learn it at once.
+    m_nodelist_debounce = new Timer(300, Timer::TYPE_ONESHOT, false);
+    m_nodelist_debounce->expired.connect(
+        mem_fun(*this, &Reflector::onNodeListDebounce));
 
     ReflectorTrunkManager::instance()->send_hello();
 
@@ -1428,6 +1435,7 @@ void Reflector::clientDisconnected(Async::FramedTcpConnection *con,
   ReflectorClient *client = (*it).second;
 
   TGHandler::instance()->removeClient(client);
+  scheduleNodeListBroadcast();   // its TGs may no longer be used
   // Full-duplex: drop this client from any per-TG mixer and tear down an
   // empty mixer (self-heals the mesh talker count via sourceActivity).
   removeFromAllMixers(client);
@@ -4455,6 +4463,30 @@ void Reflector::forwardTrunkFlushToTwin(uint32_t tg)
 } /* Reflector::forwardTrunkFlushToTwin */
 
 
+void Reflector::forwardTrunkInterestToTwin(const std::string& section,
+    const std::vector<uint32_t>& wire_tgs)
+{
+  if (m_twin_link != nullptr)
+  {
+    m_twin_link->sendTrunkInterest(section, wire_tgs);
+  }
+} /* Reflector::forwardTrunkInterestToTwin */
+
+
+void Reflector::applyTwinTrunkInterest(const std::string& section,
+    const std::vector<uint32_t>& wire_tgs)
+{
+  for (auto* link : m_trunk_links)
+  {
+    if (link->section() == section)
+    {
+      link->applyInterestFromTwin(wire_tgs);
+      return;
+    }
+  }
+} /* Reflector::applyTwinTrunkInterest */
+
+
 void Reflector::forwardAudioToSatellitesExcept(SatelliteLink* except,
     uint32_t tg, const std::vector<uint8_t>& audio)
 {
@@ -5266,7 +5298,10 @@ void Reflector::scheduleTgInterestUpdate(void)
   
 
   // Add tg_monitor from routing entries
+  // Nodes behind BLV trunks (node list, msg 133): the TG they have
+  // SELECTED counts as much as the ones they monitor.
   node_table.for_each([&](const RoutingEntry& e) {
+    if (e.tg > 0) local_interest.insert(static_cast<uint32_t>(e.tg));
     if (e.tg_monitor) {  // Check if optional has a value
       for (int tg : *e.tg_monitor)  // Dereference to get the vector
       {
@@ -7362,6 +7397,11 @@ void Reflector::on_trunk_udp_data_recived(const IpAddress& addr, uint16_t port, 
         // keep remote peer in routing table får 5 minutes
         node_table.refresh_ttl_by_trunk(addr.toString(), 300s);
 
+        // Nodes behind this BLV trunk may have joined/left TGs owned on
+        // the GEU side: recompute our TG interest (TrunkLink only sends if
+        // the set actually changed).
+        scheduleTgInterestUpdate();
+
       //  ReflectorTrunkManager::instance()->handleOutgoingAudio_resend(0, ss, addr.toString());
 
 
@@ -7498,6 +7538,21 @@ void Reflector::send_trunk_tg_filter_message()
 
 
 }
+
+void Reflector::scheduleNodeListBroadcast(void)
+{
+  if (m_nodelist_debounce == nullptr) return;
+  m_nodelist_debounce->setEnable(false);
+  m_nodelist_debounce->setEnable(true);
+} /* Reflector::scheduleNodeListBroadcast */
+
+
+void Reflector::onNodeListDebounce(Async::Timer*)
+{
+  m_nodelist_debounce->setEnable(false);
+  Brodcast_list_to_peer_routing();
+} /* Reflector::onNodeListDebounce */
+
 
 void Reflector::Brodcast_list_to_peer_routing_T(Timer* t)
 {
